@@ -1,1238 +1,529 @@
 import 'package:flutter/material.dart';
-import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:forui/forui.dart';
 
-import '../api/api_exception.dart';
-import '../api/journal_store.dart';
-import '../api/media_channel.dart';
-import '../api/plantpal_api.dart';
-import '../models/models.dart';
-import '../theme/pp_theme.dart';
-import '../widgets/async_view.dart';
-import '../widgets/pp_common.dart';
-import '../widgets/pp_sheets.dart';
-import 'diagnosis_screen.dart';
-import 'root_shell.dart';
+import '../theme/icons.dart';
 
+import '../data/mock.dart';
+import '../routes.dart';
+import '../theme/tokens.dart';
+import '../widgets/bits.dart';
+import '../widgets/pp.dart';
+import 'scan_screen.dart';
+import 'sheets.dart';
+
+/// S14 Plant detail with Care, Growth, Journal and Info sections.
 class PlantDetailScreen extends StatefulWidget {
-  const PlantDetailScreen({super.key, required this.plantId});
-
-  final int plantId;
+  const PlantDetailScreen({
+    super.key,
+    required this.plantId,
+    this.initialTab = 0,
+  });
+  final String plantId;
+  final int initialTab;
 
   @override
   State<PlantDetailScreen> createState() => _PlantDetailScreenState();
 }
 
-class _Detail {
-  _Detail(this.plant, this.carePlan, this.growth, this.activities, this.journal);
-  final Plant plant;
-  final CarePlan? carePlan;
-  final List<GrowthMetric> growth;
-  final List<ActivityLog> activities;
-  final List<JournalEntry> journal;
-}
-
 class _PlantDetailScreenState extends State<PlantDetailScreen> {
-  final _api = PlantPalApi.instance;
-  final _store = JournalStore.instance;
   static const _tabs = ['Care', 'Growth', 'Journal', 'Info'];
-  String _tab = 'Care';
-  bool _busy = false;
-  bool _diagnosing = false;
+  late int _tab = widget.initialTab;
+  bool _menu = false;
+  late final Plant _p = plantById(widget.plantId);
 
-  List<LocalNote> _notes = const [];
-  final _noteDraft = TextEditingController();
-  Future<void> Function()? _reload;
+  void _diagnose() => Navigator.of(context)
+      .pushNamed(R.scan, arguments: const ScanArgs(mode: ScanMode.diagnose));
 
-  @override
-  void initState() {
-    super.initState();
-    _refreshNotes();
-  }
-
-  @override
-  void dispose() {
-    _noteDraft.dispose();
-    super.dispose();
-  }
-
-  Future<void> _refreshNotes() async {
-    final notes = await _store.forPlant(widget.plantId);
-    if (mounted) setState(() => _notes = notes);
-  }
-
-  Future<_Detail> _load() async {
-    final plant = await _api.plant(widget.plantId);
-    CarePlan? care;
-    try {
-      care = await _api.carePlan(widget.plantId);
-    } catch (_) {}
-    List<GrowthMetric> growth = const [];
-    try {
-      growth = await _api.growth(widget.plantId);
-    } catch (_) {}
-    List<ActivityLog> acts = const [];
-    try {
-      acts = await _api.activities(widget.plantId);
-    } catch (_) {}
-    List<JournalEntry> journal = const [];
-    try {
-      journal = await _api.journal(plantId: widget.plantId);
-    } catch (_) {}
-    return _Detail(plant, care, growth, acts, journal);
+  Future<void> _menuPick(Future<void> Function() action) async {
+    setState(() => _menu = false);
+    await action();
   }
 
   @override
   Widget build(BuildContext context) {
+    final p = _p;
+    final heroH = 318 + topGap(context, 0);
     return Scaffold(
-      backgroundColor: PP.bone,
-      body: AsyncView<_Detail>(
-        load: _load,
-        padding: const EdgeInsets.only(top: 120),
-        builder: (context, d, reload) {
-          return SingleChildScrollView(
-            child: Column(
-              children: [
-                _hero(context, d.plant, reload),
-                Transform.translate(
-                  offset: const Offset(0, -24),
-                  child: _sheet(context, d, reload),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _hero(
-      BuildContext context, Plant plant, Future<void> Function() reload) {
-    final health = plant.healthScore;
-    // `reload` is captured by the menu callbacks below.
-    _reload = reload;
-    return SizedBox(
-      height: 380,
-      child: Stack(
+      body: Stack(
         children: [
-          Positioned.fill(
-            child: PlantImage(
-              imageUrl: plant.photoUrl,
-              radius: 0,
-              iconSize: 250,
-              child: plant.photoUrl.startsWith('http')
-                  ? null
-                  : Icon(LucideIcons.sprout,
-                      size: 250, color: PP.forest.withValues(alpha: 0.4)),
-            ),
-          ),
-          const Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0x33000000), Colors.transparent, Color(0x22000000)],
-                  stops: [0.0, 0.4, 1.0],
-                ),
-              ),
-            ),
-          ),
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(22, 14, 22, 0),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  RoundIconButton(
-                    icon: LucideIcons.chevronLeft,
-                    onTap: () => Navigator.of(context).maybePop(),
-                  ),
-                  _PlantMenu(
-                    onChangePhoto: () => _changePhoto(plant),
-                    onDelete: () => _confirmDelete(plant),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          Positioned(
-            top: 120,
-            right: 24,
-            child: _GlassStat(
-              icon: LucideIcons.heartPulse,
-              label: 'Health\nscore',
-              value: '$health',
-            ),
-          ),
-          Positioned(
-            top: 184,
-            left: 22,
-            child: _GlassStat(
-              icon: LucideIcons.hand,
-              label: 'Care\nlevel',
-              value: _difficultyLabel(plant.species.difficulty),
-            ),
-          ),
-          Positioned(
-            top: 262,
-            right: 46,
-            child: _GlassStat(
-              icon: LucideIcons.shield,
-              label: 'Pet\nsafe',
-              value: plant.species.petSafe ? 'Yes' : 'No',
-              light: true,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _difficultyLabel(Difficulty d) => switch (d) {
-        Difficulty.easy => 'Easy',
-        Difficulty.medium => 'Medium',
-        Difficulty.hard => 'Hard',
-      };
-
-  int get _unsynced => _notes.where((n) => !n.synced).length;
-
-  Widget _sheet(BuildContext context, _Detail d, Future<void> Function() reload) {
-    final plant = d.plant;
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        color: PP.bone,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(38)),
-        boxShadow: [
-          BoxShadow(
-              color: PP.inkA(0.10),
-              blurRadius: 40,
-              offset: const Offset(0, -18)),
-        ],
-      ),
-      padding: const EdgeInsets.fromLTRB(22, 24, 22, 40),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
+          Column(
             children: [
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                child: ListView(
+                  padding: EdgeInsets.zero,
                   children: [
-                    Text(plant.displayName,
-                        style: TextStyle(
-                            fontSize: 27,
-                            height: 1.05,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: PP.track(27, -0.035))),
-                    const SizedBox(height: 2),
-                    Text(
-                        [
-                          if (plant.location.isNotEmpty) plant.location,
-                          if (plant.species.scientificName.isNotEmpty)
-                            plant.species.scientificName,
-                        ].join(' · '),
-                        style: TextStyle(
-                            fontSize: 15,
-                            fontStyle: FontStyle.italic,
-                            color: PP.inkA(0.5))),
-                  ],
-                ),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text('Health',
-                      style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: PP.inkA(0.45))),
-                  Text('${plant.healthScore}',
-                      style: TextStyle(
-                          fontSize: 24,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: PP.track(24, -0.03),
-                          color: PP.forest)),
-                ],
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              Tag('${_difficultyLabel(plant.species.difficulty)} care'),
-              if (plant.species.petSafe) const Tag('Pet-friendly'),
-              if (plant.species.family.isNotEmpty) Tag(plant.species.family),
-            ],
-          ),
-          const SizedBox(height: 18),
-          Container(
-            padding: const EdgeInsets.all(5),
-            decoration: BoxDecoration(
-              color: PP.pale4,
-              borderRadius: BorderRadius.circular(26),
-            ),
-            child: Row(
-              children: [
-                for (final t in _tabs)
-                  Expanded(
-                    child: GestureDetector(
-                      onTap: () => setState(() => _tab = t),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 11),
-                        decoration: BoxDecoration(
-                          color:
-                              _tab == t ? Colors.white : Colors.transparent,
-                          borderRadius: BorderRadius.circular(22),
-                        ),
-                        alignment: Alignment.center,
-                        child: Text(t,
-                            style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: _tab == t ? PP.ink : PP.inkA(0.5))),
+                    SizedBox(
+                      height: heroH + 26,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            top: 0,
+                            height: heroH,
+                            child: const DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: PP.mint,
+                                borderRadius: BorderRadius.vertical(
+                                  bottom: Radius.circular(PP.radiusLg),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            top: heroH - 16 - 276,
+                            height: 276,
+                            child: Semantics(
+                              label: p.name,
+                              image: true,
+                              child: PlantImg(p.image, height: 276),
+                            ),
+                          ),
+                          Positioned(
+                            top: topGap(context, 28),
+                            left: 16,
+                            right: 16,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const BackBtn(),
+                                PPIconBtn(
+                                  PPIcons.ellipsisVertical,
+                                  label: 'More: edit, change photo, delete',
+                                  onTap: () => setState(() => _menu = !_menu),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Positioned(
+                            right: 28,
+                            top: heroH - 26,
+                            child: PPIconBtn(
+                              PPIcons.stethoscope,
+                              label: 'Ask the plant doctor',
+                              size: 56,
+                              iconSize: 25,
+                              fg: PP.teal,
+                              onTap: _diagnose,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 96),
-            child: _panel(d, reload),
-          ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(child: _primaryAction(d, reload)),
-              const SizedBox(width: 10),
-              GestureDetector(
-                onTap: _diagnosing ? null : () => _openChat(d.plant),
-                child: Container(
-                  width: 62,
-                  height: 58,
-                  decoration: BoxDecoration(
-                    color: PP.pale2,
-                    borderRadius: BorderRadius.circular(32),
-                  ),
-                  child: _diagnosing
-                      ? const Padding(
-                          padding: EdgeInsets.all(18),
-                          child: CircularProgressIndicator(
-                              strokeWidth: 2.2, color: PP.forest),
-                        )
-                      : const Icon(LucideIcons.stethoscope,
-                          size: 21, color: PP.forest),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _primaryAction(_Detail d, Future<void> Function() reload) {
-    final (label, action) = switch (_tab) {
-      'Growth' => ('Log growth', () => _logGrowthSheet(reload)),
-      'Journal' => (
-          _unsynced > 0 ? 'Sync to cloud ($_unsynced)' : 'Synced with cloud',
-          _unsynced > 0 ? () => _syncNotes(reload) : null,
-        ),
-      'Info' => ('Ask plant doctor', () => _openChat(d.plant)),
-      _ => ('Log care', () => _logCareSheet(reload)),
-    };
-    final disabled = _busy || _diagnosing || action == null;
-    return PrimaryButton(
-      label: _busy ? 'Working…' : label,
-      background: disabled ? PP.inkA(0.4) : PP.ink,
-      onPressed: disabled ? null : action,
-    );
-  }
-
-  // ── actions ───────────────────────────────────────────────────────────────
-
-  Future<void> _logCareSheet(Future<void> Function() reload) async {
-    var choice = 'Water';
-    final picked = await showPPSheet<String>(
-      context,
-      title: 'Log care',
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheet) => Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('What did you do for this plant?',
-                style: TextStyle(fontSize: 13, color: PP.inkA(0.6))),
-            const SizedBox(height: 12),
-            PPChoiceChips(
-              options: const ['Water', 'Fertilize', 'Mist', 'Rotate', 'Repot'],
-              value: choice,
-              onChanged: (v) => setSheet(() => choice = v),
-            ),
-            const SizedBox(height: 16),
-            PrimaryButton(
-              label: 'Log it',
-              background: PP.forest,
-              onPressed: () => Navigator.of(ctx).pop(choice),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (picked == null) return;
-    const map = {
-      'Water': 'watered',
-      'Fertilize': 'fertilized',
-      'Mist': 'misted',
-      'Rotate': 'rotated',
-      'Repot': 'repotted',
-    };
-    setState(() => _busy = true);
-    try {
-      await _api.logActivity(widget.plantId,
-          activityType: map[picked]!, notes: 'Logged from plant detail');
-      if (mounted) showPPSnack(context, '$picked logged');
-      await reload();
-    } on ApiException catch (e) {
-      if (mounted) showPPSnack(context, e.message, error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _logGrowthSheet(Future<void> Function() reload) async {
-    final height = TextEditingController();
-    var rate = 'moderate';
-    final ok = await showPPSheet<bool>(
-      context,
-      title: 'Log growth',
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheet) => Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            PPSheetField(
-              controller: height,
-              hint: 'Height in cm',
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              autofocus: true,
-            ),
-            const SizedBox(height: 12),
-            Text('Growth rate',
-                style: TextStyle(fontSize: 12.5, color: PP.inkA(0.5))),
-            const SizedBox(height: 8),
-            PPChoiceChips(
-              options: const ['slow', 'moderate', 'fast'],
-              value: rate,
-              onChanged: (v) => setSheet(() => rate = v),
-            ),
-            const SizedBox(height: 16),
-            PrimaryButton(
-              label: 'Save measurement',
-              background: PP.forest,
-              onPressed: () => Navigator.of(ctx).pop(true),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (ok != true) return;
-    final cm = double.tryParse(height.text.trim());
-    if (cm == null || cm <= 0) {
-      if (mounted) showPPSnack(context, 'Enter a valid height', error: true);
-      return;
-    }
-    setState(() => _busy = true);
-    try {
-      await _api.logGrowth(widget.plantId, heightCm: cm, rate: rate);
-      if (mounted) showPPSnack(context, 'Growth logged');
-      await reload();
-    } on ApiException catch (e) {
-      if (mounted) showPPSnack(context, e.message, error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _addNote(String plantName) async {
-    final text = _noteDraft.text.trim();
-    if (text.isEmpty) return;
-    _noteDraft.clear();
-    await _store.add(
-        plantId: widget.plantId, plantName: plantName, text: text);
-    await _refreshNotes();
-  }
-
-  Future<void> _syncNotes(Future<void> Function() reload) async {
-    setState(() => _busy = true);
-    var failed = 0;
-    try {
-      for (final n in _notes.where((n) => !n.synced).toList()) {
-        try {
-          final entry = await _api.createJournalEntry(
-            type: 'note',
-            plantId: n.plantId,
-            note: n.text,
-            date: n.createdAt,
-          );
-          await _store.markSynced(n.id, remoteId: entry.id);
-        } on ApiException {
-          failed++;
-        }
-      }
-      await _refreshNotes();
-      await reload();
-      if (mounted) {
-        showPPSnack(
-          context,
-          failed == 0
-              ? 'Journal synced to cloud'
-              : '$failed note(s) failed to sync',
-          error: failed != 0,
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  /// Opens the plant doctor as a fast, unlimited text chat seeded with this
-  /// plant's context (`POST /diagnosis/chat`). Photo-based disease diagnosis
-  /// lives on the Scan tab's "Diagnose" mode.
-  Future<void> _openChat(Plant plant) async {
-    setState(() => _diagnosing = true);
-    try {
-      final ctx = [
-        plant.displayName,
-        if (plant.species.commonName.isNotEmpty &&
-            plant.species.commonName != plant.displayName)
-          '(${plant.species.commonName})',
-        if (plant.location.isNotEmpty) 'in the ${plant.location}',
-        'health ${plant.healthScore}/100',
-      ].join(' ');
-      final session = await _api.startChat(context: ctx);
-      if (!mounted) return;
-      Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => DiagnosisScreen(
-            sessionId: session.id, plantName: plant.displayName),
-      ));
-    } on ApiException catch (e) {
-      if (mounted) showPPSnack(context, e.message, error: true);
-    } finally {
-      if (mounted) setState(() => _diagnosing = false);
-    }
-  }
-
-  Future<void> _changePhoto(Plant plant) async {
-    final source = await showPPSheet<String>(
-      context,
-      title: 'Change photo',
-      builder: (ctx) => Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _sourceRow(ctx, LucideIcons.camera, 'Take a photo', 'camera'),
-          const SizedBox(height: 8),
-          _sourceRow(ctx, LucideIcons.image, 'Choose from gallery', 'gallery'),
-        ],
-      ),
-    );
-    if (source == null || !mounted) return;
-    setState(() => _busy = true);
-    try {
-      final bytes = source == 'camera'
-          ? await MediaChannel.capture()
-          : await MediaChannel.pickFromGallery();
-      if (bytes == null) return; // cancelled
-      await _api.updatePlantPhoto(plant.id, bytes);
-      if (mounted) showPPSnack(context, 'Photo updated');
-      await _reload?.call();
-    } on MediaException catch (e) {
-      if (mounted) showPPSnack(context, e.message, error: true);
-    } on ApiException catch (e) {
-      if (mounted) showPPSnack(context, e.message, error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Widget _sourceRow(
-      BuildContext ctx, IconData icon, String label, String value) {
-    return GestureDetector(
-      onTap: () => Navigator.of(ctx).pop(value),
-      behavior: HitTestBehavior.opaque,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Row(
-          children: [
-            Icon(icon, size: 20, color: PP.forest),
-            const SizedBox(width: 14),
-            Text(label,
-                style: const TextStyle(
-                    fontSize: 14.5, fontWeight: FontWeight.w600)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _confirmDelete(Plant plant) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: PP.bone,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
-        title: Row(
-          children: [
-            const Text('🥀', style: TextStyle(fontSize: 22)),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text('Let ${plant.displayName} go?',
-                  style: const TextStyle(
-                      fontSize: 17, fontWeight: FontWeight.w600)),
-            ),
-          ],
-        ),
-        content: Text(
-          "This removes ${plant.displayName} from your garden for good — its "
-          "care plan, reminders, growth history and logged care all go with "
-          "it. There's no undo.",
-          style: TextStyle(fontSize: 13.5, height: 1.5, color: PP.inkA(0.65)),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text('Keep it',
-                style: TextStyle(
-                    fontWeight: FontWeight.w700, color: PP.forest)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Delete',
-                style: TextStyle(
-                    fontWeight: FontWeight.w700, color: PP.danger)),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
-    setState(() => _busy = true);
-    try {
-      await _api.deletePlant(plant.id);
-      if (!mounted) return;
-      showPPSnack(context, '${plant.displayName} removed from your garden');
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (_) => const RootShell(initialIndex: 1)),
-        (r) => false,
-      );
-    } on ApiException catch (e) {
-      if (mounted) {
-        setState(() => _busy = false);
-        showPPSnack(context, e.message, error: true);
-      }
-    }
-  }
-
-  // ── panels ────────────────────────────────────────────────────────────────
-
-  Widget _panel(_Detail d, Future<void> Function() reload) {
-    switch (_tab) {
-      case 'Growth':
-        return _growthPanel(d);
-      case 'Journal':
-        return _journalPanel(d);
-      case 'Info':
-        return _infoPanel(d);
-      default:
-        return _carePanel(d);
-    }
-  }
-
-  Widget _carePanel(_Detail d) {
-    final c = d.carePlan;
-    if (c == null) {
-      return _softPanel(
-          'No care plan yet. Scan-confirmed plants get one automatically.');
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _grid([
-          _Cell(
-              'Watering',
-              c.wateringFrequencyDays > 0
-                  ? 'Every ${c.wateringFrequencyDays}d'
-                  : (c.wateringMethod.isEmpty ? '—' : c.wateringMethod),
-              c.wateringAmount.isEmpty ? null : c.wateringAmount),
-          _Cell('Light',
-              c.lightRequirement.isEmpty ? '—' : c.lightRequirement),
-          _Cell(
-              'Temperature',
-              (c.tempMinC == 0 && c.tempMaxC == 0)
-                  ? '—'
-                  : '${c.tempMinC}–${c.tempMaxC} °C'),
-          _Cell('Humidity',
-              c.humidityRequirement.isEmpty ? '—' : c.humidityRequirement),
-        ]),
-        if (c.wateringTips.isNotEmpty) ...[
-          const SizedBox(height: 10),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: PP.pale1,
-              borderRadius: BorderRadius.circular(22),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const Icon(LucideIcons.droplet, size: 15, color: PP.forest),
-                    const SizedBox(width: 8),
-                    Text('WATERING TIP',
-                        style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1,
-                            color: PP.forest)),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.baseline,
+                            textBaseline: TextBaseline.alphabetic,
+                            children: [
+                              Expanded(child: PPHeading(p.name, size: 26)),
+                              Semantics(
+                                label:
+                                    'Health ${p.health}, ${p.healthy ? 'healthy' : 'needs care'}',
+                                child: Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.baseline,
+                                  textBaseline: TextBaseline.alphabetic,
+                                  children: [
+                                    PPHeading(
+                                      '${p.health}',
+                                      size: 30,
+                                      color: p.healthy ? PP.teal : PP.danger,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    T(
+                                      p.healthy ? 'Healthy' : 'Needs care',
+                                      size: 14,
+                                      color: p.healthy ? PP.teal : PP.danger,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          T(
+                            '${p.room} · ${p.petSafe ? 'Pet-safe' : 'Not pet-safe'}',
+                            size: 14,
+                            color: PP.mute,
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                      child: FTabs(
+                        control: .managed(
+                          initial: _tab,
+                          onChange: (i) => setState(() => _tab = i),
+                        ),
+                        children: [
+                          for (final (i, l) in _tabs.indexed)
+                            FTabEntry(label: Text(l), child: _section(i)),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
-                const SizedBox(height: 7),
-                Text(c.wateringTips,
-                    style: const TextStyle(
-                        fontSize: 13,
-                        height: 1.5,
-                        fontWeight: FontWeight.w500,
-                        color: PP.forest)),
+              ),
+              _bottomBar(),
+            ],
+          ),
+          if (_menu) ...[
+            Positioned.fill(
+              child: GestureDetector(
+                onTap: () => setState(() => _menu = false),
+              ),
+            ),
+            Positioned(
+              top: topGap(context, 84),
+              right: 16,
+              width: 200,
+              child: Container(
+                padding: const EdgeInsets.all(6),
+                decoration: cardDeco(),
+                child: Column(
+                  children: [
+                    _menuItem(
+                      PPIcons.pencil,
+                      'Edit plant',
+                      PP.ink,
+                      () => showEditPlant(context, p),
+                    ),
+                    _menuItem(
+                      PPIcons.camera,
+                      'Change photo',
+                      PP.ink,
+                      () => showChangePhoto(context, p),
+                    ),
+                    _menuItem(
+                      PPIcons.trash,
+                      'Delete plant',
+                      PP.danger2,
+                      () async {
+                        final gone = await showDeletePlant(context, p);
+                        if (gone == true && context.mounted) {
+                          Navigator.of(context).pop();
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _menuItem(
+    IconData icon,
+    String label,
+    Color color,
+    Future<void> Function() action,
+  ) => Tap(
+    onTap: () => _menuPick(action),
+    child: SizedBox(
+      height: 48,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          children: [
+            Icon(icon, size: 20, color: color),
+            const SizedBox(width: 12),
+            T(label, color: color),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  Widget _section(int tab) {
+    final p = _p;
+    switch (tab) {
+      case 0:
+        return Column(
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: StatColumn(PPIcons.droplets, '${p.waterDays}', 'days'),
+                ),
+                const SizedBox(width: 6),
+                Expanded(child: StatColumn(PPIcons.sun, p.light, p.lightNote)),
+                const SizedBox(width: 6),
+                Expanded(child: StatColumn(PPIcons.thermometer, p.temp, '°C')),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: StatColumn(PPIcons.cloudSun, p.humidity, 'humidity'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            _logRow(PPIcons.droplets, 'Watered', '8 Dec'),
+            const SizedBox(height: 8),
+            _logRow(PPIcons.rotateCw, 'Rotated', '5 Dec'),
+          ],
+        );
+      case 1:
+        return const Padding(
+          padding: EdgeInsets.symmetric(vertical: 26),
+          child: Center(
+            child: Column(
+              children: [
+                Icon(PPIcons.ruler, size: 34, color: Color(0xFF2B8C7C)),
+                SizedBox(height: 12),
+                T('No measurements yet'),
               ],
             ),
           ),
-        ],
-        if (d.activities.isNotEmpty) ...[
-          const SizedBox(height: 10),
-          Text('Recent care',
-              style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: PP.inkA(0.5))),
-          const SizedBox(height: 8),
-          for (final a in d.activities.take(3)) ...[
-            _JournalRow(
-              _titleCase(a.type),
-              [
-                if (a.loggedDate != null) _shortDate(a.loggedDate!),
-                if (a.notes.isNotEmpty) a.notes,
-              ].join(' · '),
+        );
+      case 2:
+        return const Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            FTextField(
+              label: Text('New note'),
+              hint: 'What did you notice?',
+              minLines: 3,
+              maxLines: 4,
             ),
-            const SizedBox(height: 8),
+            SizedBox(height: 14),
+            T('No notes yet', size: 14, color: PP.mute),
           ],
-        ],
-      ],
-    );
-  }
-
-  Widget _growthPanel(_Detail d) {
-    final latest = d.growth.isEmpty ? null : d.growth.first;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _grid([
-          _Cell('Height',
-              latest == null ? '—' : '${latest.heightCm.toStringAsFixed(0)} cm'),
-          _Cell('Readings', '${d.growth.length}'),
-          _Cell('Rate',
-              latest?.rate.isNotEmpty == true ? _titleCase(latest!.rate) : 'Steady'),
-          _Cell(
-              'Last logged',
-              latest?.recordedDate == null
-                  ? '—'
-                  : _shortDate(latest!.recordedDate!)),
-        ]),
-        if (d.growth.length > 1) ...[
-          const SizedBox(height: 10),
-          for (final g in d.growth.take(4)) ...[
-            _JournalRow(
-              '${g.heightCm.toStringAsFixed(0)} cm',
-              [
-                if (g.recordedDate != null) _shortDate(g.recordedDate!),
-                if (g.rate.isNotEmpty) _titleCase(g.rate),
-              ].join(' · '),
-            ),
-            const SizedBox(height: 8),
-          ],
-        ] else if (d.growth.isEmpty)
-          _softPanel('No measurements yet. Tap "Log growth" to add one.'),
-      ],
-    );
-  }
-
-  Widget _journalPanel(_Detail d) {
-    // Remote entries not already represented by a synced local note.
-    final localRemoteIds =
-        _notes.where((n) => n.remoteId != null).map((n) => n.remoteId).toSet();
-    final remoteOnly = d.journal
-        .where((e) => e.type == 'note' && !localRemoteIds.contains(e.id))
-        .toList();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Container(
-          padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(22),
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _noteDraft,
-                  minLines: 1,
-                  maxLines: 3,
-                  onSubmitted: (_) => _addNote(d.plant.displayName),
-                  style: const TextStyle(
-                      fontSize: 14, fontWeight: FontWeight.w500),
-                  decoration: InputDecoration(
-                    isCollapsed: true,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                    border: InputBorder.none,
-                    hintText: 'Write a note about this plant…',
-                    hintStyle: TextStyle(
-                        color: PP.inkA(0.4), fontWeight: FontWeight.w500),
-                  ),
-                ),
-              ),
-              GestureDetector(
-                onTap: () => _addNote(d.plant.displayName),
-                child: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: const BoxDecoration(
-                      color: PP.ink, shape: BoxShape.circle),
-                  child: const Icon(LucideIcons.plus, size: 18, color: PP.lime),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          _notes.isEmpty && remoteOnly.isEmpty
-              ? 'Notes are kept on this device until you sync them.'
-              : '$_unsynced not synced · ${_notes.length - _unsynced + remoteOnly.length} in cloud',
-          style: TextStyle(
-              fontSize: 11.5, fontWeight: FontWeight.w500, color: PP.inkA(0.45)),
-        ),
-        const SizedBox(height: 10),
-        if (_notes.isEmpty && remoteOnly.isEmpty)
-          _softPanel('No journal notes yet.')
-        else ...[
-          for (final n in _notes) ...[
-            _NoteCard(
-              text: n.text,
-              meta:
-                  '${_shortDate(n.createdAt)} · ${n.synced ? 'synced' : 'on device'}',
-              synced: n.synced,
-              onDelete: () async {
-                await _store.delete(n.id);
-                await _refreshNotes();
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
-          for (final e in remoteOnly) ...[
-            _NoteCard(
-              text: e.note,
-              meta: '${e.date == null ? '' : '${_shortDate(e.date!)} · '}synced',
-              synced: true,
-            ),
-            const SizedBox(height: 8),
-          ],
-        ],
-      ],
-    );
-  }
-
-  Widget _infoPanel(_Detail d) {
-    final s = d.plant.species;
-    final c = d.carePlan;
-    final rows = <(String, String)>[
-      if (s.commonName.isNotEmpty) ('Common name', s.commonName),
-      if (s.scientificName.isNotEmpty) ('Scientific name', s.scientificName),
-      if (s.family.isNotEmpty) ('Family', s.family),
-      if (s.origin.isNotEmpty) ('Origin', s.origin),
-      ('Care level', _difficultyLabel(s.difficulty)),
-      ('Pet-safe', s.petSafe ? 'Yes' : 'No'),
-      if (c != null && c.soilType.isNotEmpty) ('Soil', c.soilType),
-      if (c != null && c.fertilizerType.isNotEmpty)
-        ('Fertilizer', c.fertilizerType),
-      if (c != null && c.lightRequirement.isNotEmpty)
-        ('Light', c.lightRequirement),
-      if (c != null && c.humidityRequirement.isNotEmpty)
-        ('Humidity', c.humidityRequirement),
-      if (c != null && !(c.tempMinC == 0 && c.tempMaxC == 0))
-        ('Temperature', '${c.tempMinC}–${c.tempMaxC} °C'),
-      if (c != null && c.pruningFrequency.isNotEmpty)
-        ('Pruning', c.pruningFrequency),
-      if (c != null && c.repottingFrequency.isNotEmpty)
-        ('Repotting', c.repottingFrequency),
-    ];
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(22),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: Column(
-        children: [
-          for (var i = 0; i < rows.length; i++)
+        );
+      default:
+        return Column(
+          children: [
             Container(
-              padding: const EdgeInsets.symmetric(vertical: 13),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
               decoration: BoxDecoration(
-                border: i == rows.length - 1
-                    ? null
-                    : Border(bottom: BorderSide(color: PP.inkA(0.07))),
+                color: PP.teal,
+                borderRadius: BorderRadius.circular(PP.radius),
               ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                clipBehavior: Clip.none,
                 children: [
-                  SizedBox(
-                    width: 120,
-                    child: Text(rows[i].$1,
-                        style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: PP.inkA(0.45))),
+                  const Positioned(
+                    right: -34,
+                    top: -38,
+                    width: 150,
+                    height: 150,
+                    child: CustomPaint(painter: _LeafPainter()),
                   ),
-                  Expanded(
-                    child: Text(rows[i].$2,
-                        style: const TextStyle(
-                            fontSize: 13.5,
-                            height: 1.4,
-                            fontWeight: FontWeight.w600)),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      PPHeading(p.species, size: 18, color: PP.white),
+                      const SizedBox(height: 3),
+                      T('${p.family} · ${p.origin}', size: 14, color: PP.white),
+                      const SizedBox(height: 13),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: PP.lime,
+                          borderRadius: BorderRadius.circular(PP.radius),
+                        ),
+                        child: const T('Easy care', size: 14),
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
-        ],
-      ),
-    );
-  }
-
-  Widget _grid(List<Widget> cells) => GridView.count(
-        crossAxisCount: 2,
-        mainAxisSpacing: 10,
-        crossAxisSpacing: 10,
-        // Roomy enough for a label + value + a wrapped sub-line without the
-        // 1px overflow the tighter ratio produced.
-        childAspectRatio: 1.55,
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        padding: EdgeInsets.zero,
-        children: cells,
-      );
-
-  Widget _softPanel(String text) => Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 22),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(22),
-        ),
-        child: Text(text,
-            style: TextStyle(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w500,
-                color: PP.inkA(0.55))),
-      );
-
-  static String _titleCase(String s) => s.isEmpty
-      ? s
-      : s
-          .replaceAll('_', ' ')
-          .split(' ')
-          .map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}')
-          .join(' ');
-
-  static String _shortDate(DateTime d) {
-    const m = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
-    ];
-    return '${m[d.month - 1]} ${d.day}';
-  }
-}
-
-class _NoteCard extends StatelessWidget {
-  const _NoteCard({
-    required this.text,
-    required this.meta,
-    required this.synced,
-    this.onDelete,
-  });
-
-  final String text;
-  final String meta;
-  final bool synced;
-  final VoidCallback? onDelete;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: synced ? null : Border.all(color: PP.lime, width: 1.4),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(text,
-              style: const TextStyle(
-                  fontSize: 13.5, height: 1.5, fontWeight: FontWeight.w500)),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Icon(synced ? LucideIcons.cloud : LucideIcons.smartphone,
-                  size: 12, color: PP.inkA(0.4)),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(meta,
-                    style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: PP.inkA(0.4))),
-              ),
-              if (onDelete != null)
-                GestureDetector(
-                  onTap: onDelete,
-                  child: Icon(LucideIcons.trash2,
-                      size: 14, color: PP.inkA(0.35)),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: _infoTile(PPIcons.shovel, 'Soil', 'Loose, draining'),
                 ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Cell extends StatelessWidget {
-  const _Cell(this.label, this.value, [this.sub]);
-  final String label;
-  final String value;
-  final String? sub;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 13),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(22),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label,
-              style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: PP.inkA(0.45))),
-          const SizedBox(height: 2),
-          Text(value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: PP.track(18, -0.02))),
-          if (sub != null) ...[
-            const SizedBox(height: 1),
-            Text(sub!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    color: PP.inkA(0.45))),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _infoTile(PPIcons.flaskConical, 'Feed', 'Monthly'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: _infoTile(PPIcons.scissors, 'Prune', 'Yellow leaves'),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _infoTile(PPIcons.flower2, 'Repot', 'Every 2 years'),
+                ),
+              ],
+            ),
           ],
-        ],
-      ),
-    );
+        );
+    }
   }
-}
 
-class _JournalRow extends StatelessWidget {
-  const _JournalRow(this.title, this.date);
-  final String title;
-  final String date;
+  Widget _logRow(IconData icon, String label, String date) => Container(
+    padding: const EdgeInsets.fromLTRB(8, 8, 16, 8),
+    decoration: cardDeco(),
+    child: Row(
+      children: [
+        IconTile(icon, iconSize: 20),
+        const SizedBox(width: 12),
+        Expanded(child: T(label)),
+        T(date, size: 14, color: PP.mute),
+      ],
+    ),
+  );
 
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(22),
+  Widget _infoTile(IconData icon, String label, String value) => Container(
+    padding: const EdgeInsets.fromLTRB(14, 14, 14, 15),
+    decoration: cardDeco(),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        IconTile(icon, size: 38, iconSize: 19),
+        const SizedBox(height: 16),
+        T(label, size: 13, color: PP.mute),
+        T(value, maxLines: 1),
+      ],
+    ),
+  );
+
+  Widget _bottomBar() {
+    final (caption, value, action) = switch (_tab) {
+      0 => (
+        'Next water',
+        _p.nextWater,
+        FButton(
+          size: .sm,
+          mainAxisSize: .min,
+          onPress: () => showLogCare(context, _p),
+          suffix: Icon(PPIcons.droplets),
+          child: const Text('Log care'),
+        ),
       ),
+      1 => (
+        'Last height',
+        'None',
+        FButton(
+          size: .sm,
+          mainAxisSize: .min,
+          onPress: () => showLogGrowth(context),
+          suffix: Icon(PPIcons.ruler),
+          child: const Text('Log growth'),
+        ),
+      ),
+      2 => (
+        'Notes',
+        '0',
+        FButton(
+          variant: .outline,
+          size: .sm,
+          mainAxisSize: .min,
+          onPress: null,
+          child: const Text('Synced with cloud'),
+        ),
+      ),
+      _ => (
+        'Something wrong?',
+        'Ask for help',
+        FButton(
+          size: .sm,
+          mainAxisSize: .min,
+          onPress: _diagnose,
+          suffix: Icon(PPIcons.stethoscope),
+          child: const Text('Plant doctor'),
+        ),
+      ),
+    };
+    return PPBottomBar(
+      padding: const EdgeInsets.fromLTRB(22, 14, 16, 18),
       child: Row(
         children: [
-          Container(
-            width: 8,
-            height: 8,
-            decoration:
-                const BoxDecoration(color: PP.forest, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title,
-                    style: const TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w600)),
-                if (date.isNotEmpty)
-                  Text(date,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500,
-                          color: PP.inkA(0.5))),
+                T(caption, size: 13, color: PP.mute),
+                T(value, size: 17, weight: FontWeight.w500),
               ],
             ),
           ),
+          action,
         ],
       ),
     );
   }
 }
 
-class _GlassStat extends StatelessWidget {
-  const _GlassStat({
-    required this.icon,
-    required this.label,
-    required this.value,
-    this.light = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final String value;
-  final bool light;
+/// Faint leaf in the corner of the Info card (100×100 design box).
+class _LeafPainter extends CustomPainter {
+  const _LeafPainter();
 
   @override
-  Widget build(BuildContext context) {
-    final fg = light ? PP.ink : PP.bone;
-    return Container(
-      width: 96,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
-      decoration: BoxDecoration(
-        color: light
-            ? PP.bone.withValues(alpha: 0.72)
-            : PP.forest.withValues(alpha: 0.55),
-        borderRadius: BorderRadius.circular(34),
-        border: Border.all(
-          color: light ? PP.lime.withValues(alpha: 0.9) : PP.lime,
-          width: 1.5,
-        ),
-        boxShadow: [
-          BoxShadow(color: PP.lime.withValues(alpha: 0.28), blurRadius: 24),
-        ],
-      ),
-      child: Column(
-        children: [
-          Icon(icon, size: 20, color: fg),
-          const SizedBox(height: 8),
-          Text(label,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                  fontSize: 11.5,
-                  height: 1.25,
-                  fontWeight: FontWeight.w600,
-                  color: fg)),
-          const SizedBox(height: 4),
-          Text(value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                  fontSize: 17, fontWeight: FontWeight.w700, color: fg)),
-        ],
-      ),
+  void paint(Canvas canvas, Size size) {
+    canvas.scale(size.width / 100);
+    canvas.translate(52, 30);
+    canvas.rotate(24 * 3.14159265 / 180);
+    canvas.scale(1.5);
+    final blade = Path()
+      ..moveTo(0, 0)
+      ..cubicTo(-5, -9, -24, -9, -25, 9)
+      ..cubicTo(-26, 26, -11, 38, 0, 46)
+      ..cubicTo(11, 38, 26, 26, 25, 9)
+      ..cubicTo(24, -9, 5, -9, 0, 0)
+      ..close();
+    canvas.drawPath(blade, Paint()..color = const Color(0xFF16806F));
+    final vein = Paint()..color = PP.teal;
+    for (final s in [1.0, -1.0]) {
+      canvas.drawPath(
+        Path()
+          ..moveTo(8 * s, 10)
+          ..quadraticBezierTo(18 * s, 5.5, 30 * s, 3)
+          ..lineTo(30 * s, 9)
+          ..quadraticBezierTo(17 * s, 11, 8 * s, 10)
+          ..close(),
+        vein,
+      );
+      canvas.drawPath(
+        Path()
+          ..moveTo(8 * s, 18)
+          ..quadraticBezierTo(18 * s, 15.5, 30 * s, 15)
+          ..lineTo(29 * s, 22)
+          ..quadraticBezierTo(17 * s, 21.5, 8 * s, 18)
+          ..close(),
+        vein,
+      );
+      canvas.drawPath(
+        Path()
+          ..moveTo(7 * s, 26)
+          ..quadraticBezierTo(18 * s, 26, 26 * s, 28)
+          ..lineTo(23 * s, 34)
+          ..quadraticBezierTo(17 * s, 31.5, 7 * s, 26)
+          ..close(),
+        vein,
+      );
+    }
+    canvas.drawLine(
+      const Offset(0, 1),
+      const Offset(0, 40),
+      Paint()
+        ..color = PP.teal
+        ..strokeWidth = 1.3,
     );
   }
-}
-
-/// The hero-overlay "⋮" menu: change photo or delete the plant.
-class _PlantMenu extends StatelessWidget {
-  const _PlantMenu({required this.onChangePhoto, required this.onDelete});
-
-  final VoidCallback onChangePhoto;
-  final VoidCallback onDelete;
 
   @override
-  Widget build(BuildContext context) {
-    return PopupMenuButton<String>(
-      color: PP.bone,
-      shape:
-          RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-      position: PopupMenuPosition.under,
-      onSelected: (v) {
-        if (v == 'photo') onChangePhoto();
-        if (v == 'delete') onDelete();
-      },
-      itemBuilder: (context) => [
-        const PopupMenuItem(
-          value: 'photo',
-          child: Row(
-            children: [
-              Icon(LucideIcons.camera, size: 18, color: PP.forest),
-              SizedBox(width: 12),
-              Text('Change photo',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-            ],
-          ),
-        ),
-        const PopupMenuItem(
-          value: 'delete',
-          child: Row(
-            children: [
-              Icon(LucideIcons.trash2, size: 18, color: PP.danger),
-              SizedBox(width: 12),
-              Text('Delete plant',
-                  style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: PP.danger)),
-            ],
-          ),
-        ),
-      ],
-      child: Container(
-        width: 44,
-        height: 44,
-        decoration: BoxDecoration(
-          color: PP.card.withValues(alpha: 0.85),
-          shape: BoxShape.circle,
-        ),
-        child: const Icon(LucideIcons.moreVertical, size: 19, color: PP.ink),
-      ),
-    );
-  }
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

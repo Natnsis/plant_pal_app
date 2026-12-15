@@ -1,33 +1,692 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Uint8List, rootBundle;
-import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'dart:async';
+import 'dart:ui' as ui;
 
-import '../api/api_exception.dart';
-import '../api/media_channel.dart';
-import '../api/plantpal_api.dart';
-import '../theme/pp_theme.dart';
-import '../widgets/async_view.dart';
-import 'diagnosis_screen.dart';
-import 'scan_result_screen.dart';
+import 'package:flutter/material.dart';
+import 'package:forui/forui.dart';
+
+import '../theme/icons.dart';
+
+import '../routes.dart';
+import '../theme/assets.dart';
+import '../theme/tokens.dart';
+import '../widgets/bits.dart';
+import '../widgets/pp.dart';
+
+enum ScanMode { identify, diagnose }
+
+/// Starting state of the scanner. The problem states are shown as-is so
+/// they can be reviewed; [ready] runs the normal shoot → read → found flow.
+enum ScanState {
+  ready,
+  found,
+  notPlant,
+  lowConfidence,
+  blurry,
+  unreadable,
+  limit,
+  denied,
+  offline,
+}
+
+class ScanArgs {
+  const ScanArgs({this.mode = ScanMode.identify, this.state = ScanState.ready});
+  final ScanMode mode;
+  final ScanState state;
+}
+
+const _frost = Color(0xF0FFFFFF); // rgba(255,255,255,.94)
 
 class ScanScreen extends StatefulWidget {
-  const ScanScreen({super.key});
+  const ScanScreen({super.key, this.args = const ScanArgs()});
+  final ScanArgs args;
 
   @override
   State<ScanScreen> createState() => _ScanScreenState();
 }
 
-class _ScanScreenState extends State<ScanScreen>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 2400),
-  )..repeat(reverse: true);
+enum _Step { ready, busy, found }
 
-  final _api = PlantPalApi.instance;
-  bool _diagnoseMode = false;
-  bool _busy = false;
-  String? _retakeHint;
+class _ScanScreenState extends State<ScanScreen> {
+  late ScanMode _mode = widget.args.mode;
+  late ScanState _problem = widget.args.state;
+  late _Step _step = widget.args.state == ScanState.found
+      ? _Step.found
+      : _Step.ready;
+  bool _flash = true;
+  Timer? _t;
+
+  @override
+  void dispose() {
+    _t?.cancel();
+    super.dispose();
+  }
+
+  bool get _blocked =>
+      _problem == ScanState.limit || _problem == ScanState.denied;
+
+  void _shoot() {
+    if (_mode == ScanMode.diagnose) {
+      Navigator.of(context).pushNamed(R.plantDoctor);
+      return;
+    }
+    _t?.cancel();
+    setState(() {
+      _problem = ScanState.ready;
+      _step = _Step.busy;
+    });
+    _t = Timer(const Duration(milliseconds: 1800), () {
+      if (mounted) setState(() => _step = _Step.found);
+    });
+  }
+
+  String? get _alert => switch (_problem) {
+    ScanState.notPlant => 'I don’t see a plant here.',
+    ScanState.lowConfidence => 'Only 41% sure. Get closer.',
+    ScanState.blurry => 'Too blurry. Hold still.',
+    ScanState.unreadable => 'Couldn’t read that. Try more light.',
+    ScanState.limit => 'No scans left. Back tomorrow.',
+    ScanState.denied => 'Camera access is off.',
+    ScanState.offline => 'You’re offline.',
+    _ => null,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final bottom = MediaQuery.paddingOf(context).bottom;
+    return Scaffold(
+      backgroundColor: const Color(0xFFD5DCDF),
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: _Viewfinder(mode: _mode, problem: _problem),
+          ),
+          Positioned(
+            left: 16,
+            right: 16,
+            top: topGap(context, 28),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Tap(
+                  onTap: () => Navigator.of(context).maybePop(),
+                  child: Container(
+                    height: 48,
+                    padding: const EdgeInsets.fromLTRB(4, 0, 20, 0),
+                    decoration: BoxDecoration(
+                      color: _frost,
+                      borderRadius: BorderRadius.circular(PP.radius),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconTile(PPIcons.arrowLeft, size: 40),
+                        SizedBox(width: 10),
+                        T('Go back'),
+                      ],
+                    ),
+                  ),
+                ),
+                PPIconBtn(
+                  _flash ? PPIcons.zap : PPIcons.zapOff,
+                  label: 'Flash',
+                  iconSize: 21,
+                  bordered: false,
+                  bg: _flash ? PP.lime : _frost,
+                  onTap: () => setState(() => _flash = !_flash),
+                ),
+              ],
+            ),
+          ),
+          Positioned(
+            left: 14,
+            right: 14,
+            bottom: 18 + bottom,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 220),
+              child: KeyedSubtree(
+                key: ValueKey('$_mode$_step$_problem'),
+                child: _controls(),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _controls() {
+    if (_mode == ScanMode.identify && _step == _Step.busy) {
+      return _Frosted(
+        padding: const EdgeInsets.all(8),
+        child: const Row(
+          children: [
+            PPSpinner(size: 64, stroke: 5),
+            SizedBox(width: 13),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  T('Reading your plant…', size: 17),
+                  T('This takes a few seconds', size: 14, color: PP.mute),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    if (_mode == ScanMode.identify && _step == _Step.found) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Tap(
+            onTap: () => setState(() => _step = _Step.ready),
+            child: Container(
+              height: 48,
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              decoration: BoxDecoration(
+                color: _frost,
+                borderRadius: BorderRadius.circular(PP.radius),
+              ),
+              alignment: Alignment.center,
+              child: const T('Not this plant? Scan again', size: 14),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Tap(
+            label: 'Monstera, 94% match. See the result',
+            onTap: () => Navigator.of(context).pushNamed(R.scanResult),
+            child: _Frosted(
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                children: [
+                  const PlantThumb(
+                    PPImg.monstera,
+                    size: 68,
+                    radius: PP.radiusLg,
+                  ),
+                  const SizedBox(width: 13),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        T('Monstera', size: 17),
+                        T(
+                          'Indoor plant · 94% match',
+                          size: 13,
+                          color: PP.mute,
+                          maxLines: 1,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Container(
+                    width: 68,
+                    height: 68,
+                    decoration: BoxDecoration(
+                      color: PP.lime,
+                      borderRadius: BorderRadius.circular(PP.radiusLg),
+                    ),
+                    child: const Icon(
+                      PPIcons.arrowRight,
+                      size: 26,
+                      color: PP.ink,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    final alert = _alert;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_problem == ScanState.offline) ...[
+          const Center(child: _Hint('Your photo is saved')),
+          const SizedBox(height: 10),
+        ],
+        if (alert != null) ...[
+          _Frosted(
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const IconTile(
+                      PPIcons.triangleAlert,
+                      size: 48,
+                      iconSize: 22,
+                      bg: PP.sand,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(0, 3, 8, 3),
+                        child: T(alert),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_problem == ScanState.denied) ...[
+                  const SizedBox(height: 10),
+                  FButton(
+                    variant: .secondary,
+                    size: .sm,
+                    onPress: () {},
+                    child: const Text('Open settings'),
+                  ),
+                ],
+                if (_problem == ScanState.offline) ...[
+                  const SizedBox(height: 10),
+                  FButton(
+                    variant: .secondary,
+                    size: .sm,
+                    onPress: _shoot,
+                    child: const Text('Try again with this photo'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ] else ...[
+          Center(
+            child: _Hint(
+              _mode == ScanMode.identify
+                  ? 'Frame the whole plant'
+                  : 'Photograph the affected leaves',
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (_mode == ScanMode.diagnose) ...[
+          Tap(
+            onTap: () {},
+            child: _Frosted(
+              padding: const EdgeInsets.fromLTRB(6, 6, 18, 6),
+              child: const Row(
+                children: [
+                  PlantThumb(
+                    PPImg.monsteraTall,
+                    size: 52,
+                    color: PP.sand,
+                    alignY: -.88,
+                  ),
+                  SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        T('Which plant is it?', size: 13, color: PP.mute),
+                        T('Little Monstera · Bedroom'),
+                      ],
+                    ),
+                  ),
+                  Icon(PPIcons.chevronDown, size: 22, color: PP.ink),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+        Center(
+          child: _ModeSwitch(
+            mode: _mode,
+            onChanged: (m) => setState(() {
+              _mode = m;
+              _problem = ScanState.ready;
+              _step = _Step.ready;
+            }),
+          ),
+        ),
+        const SizedBox(height: 10),
+        _Frosted(
+          padding: const EdgeInsets.fromLTRB(12, 8, 22, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: PPIconBtn(
+                    PPIcons.images,
+                    label: 'Choose from gallery',
+                    size: 56,
+                    iconSize: 23,
+                    bg: PP.bone,
+                    bordered: false,
+                    onTap: _shoot,
+                  ),
+                ),
+              ),
+              _Shutter(enabled: !_blocked, onTap: _shoot),
+              Expanded(
+                child: T(
+                  _mode == ScanMode.diagnose
+                      ? '5 checks\nleft today'
+                      : (_problem == ScanState.limit
+                            ? '0 scans\nleft today'
+                            : '3 scans\nleft today'),
+                  size: 14,
+                  align: TextAlign.right,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _Frosted extends StatelessWidget {
+  const _Frosted({required this.child, required this.padding});
+  final Widget child;
+  final EdgeInsets padding;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: padding,
+    decoration: BoxDecoration(
+      color: _frost,
+      borderRadius: BorderRadius.circular(PP.radiusLg),
+    ),
+    child: child,
+  );
+}
+
+class _Hint extends StatelessWidget {
+  const _Hint(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
+    decoration: BoxDecoration(
+      color: const Color(0xE02A3244),
+      borderRadius: BorderRadius.circular(PP.radius),
+    ),
+    child: T(text, size: 14, color: PP.white),
+  );
+}
+
+class _ModeSwitch extends StatelessWidget {
+  const _ModeSwitch({required this.mode, required this.onChanged});
+  final ScanMode mode;
+  final ValueChanged<ScanMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(3),
+    decoration: BoxDecoration(
+      color: _frost,
+      borderRadius: BorderRadius.circular(PP.radius),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (m, l) in [
+          (ScanMode.identify, 'Identify'),
+          (ScanMode.diagnose, 'Diagnose'),
+        ])
+          Tap(
+            onTap: () => onChanged(m),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              constraints: const BoxConstraints(minWidth: 112, minHeight: 48),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: m == mode ? PP.ink : Colors.transparent,
+                borderRadius: BorderRadius.circular(PP.radius),
+              ),
+              child: T(l, size: 14, color: m == mode ? PP.white : PP.ink),
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
+class _Shutter extends StatelessWidget {
+  const _Shutter({required this.enabled, required this.onTap});
+  final bool enabled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!enabled) {
+      return Container(
+        width: 68,
+        height: 68,
+        decoration: BoxDecoration(
+          color: const Color(0xFFDFDDD1),
+          shape: BoxShape.circle,
+          border: Border.all(color: PP.stone, width: 5),
+        ),
+      );
+    }
+    return Tap(
+      label: 'Take photo',
+      onTap: onTap,
+      child: Container(
+        width: 72,
+        height: 72,
+        padding: const EdgeInsets.all(5),
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(color: PP.ink, width: 4),
+        ),
+        child: const DecoratedBox(
+          decoration: BoxDecoration(color: PP.lime, shape: BoxShape.circle),
+        ),
+      ),
+    );
+  }
+}
+
+/// Stand-in for the live camera: a soft studio backdrop with the subject
+/// plant and the animated scan frame.
+class _Viewfinder extends StatelessWidget {
+  const _Viewfinder({required this.mode, required this.problem});
+  final ScanMode mode;
+  final ScanState problem;
+
+  @override
+  Widget build(BuildContext context) {
+    if (problem == ScanState.denied) {
+      return const ColoredBox(
+        color: Color(0xFF0A5A4E),
+        child: Align(
+          alignment: Alignment(0, -.3),
+          child: Icon(PPIcons.cameraOffLight, size: 92, color: PP.sand),
+        ),
+      );
+    }
+    final size = MediaQuery.sizeOf(context);
+    final dy = (size.height - 800) / 2;
+    if (mode == ScanMode.diagnose) {
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          Image.asset(
+            PPImg.sickPhoto,
+            fit: BoxFit.cover,
+            alignment: const Alignment(-.84, -1),
+          ),
+          const Positioned(
+            left: 0,
+            right: 0,
+            top: 0,
+            height: 120,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0x73082B26), Color(0x00082B26)],
+                ),
+              ),
+            ),
+          ),
+          _frame(dy),
+        ],
+      );
+    }
+
+    Widget subject;
+    switch (problem) {
+      case ScanState.notPlant:
+        subject = Positioned(
+          left: 0,
+          right: 0,
+          top: 196 + dy,
+          height: 300,
+          child: const PlantImg(PPImg.pot, height: 300),
+        );
+      case ScanState.lowConfidence:
+        subject = Positioned(
+          left: 66,
+          width: size.width,
+          top: 250 + dy,
+          height: 170,
+          child: const PlantImg(PPImg.monsteraTall, height: 170),
+        );
+      case ScanState.blurry:
+        subject = Positioned(
+          left: 0,
+          right: 0,
+          top: 70 + dy,
+          height: 640,
+          child: ImageFiltered(
+            imageFilter: ui.ImageFilter.blur(sigmaX: 9, sigmaY: 9),
+            child: const PlantImg(PPImg.monstera, height: 640),
+          ),
+        );
+      case ScanState.ready || ScanState.found:
+        subject = Positioned(
+          left: 0,
+          right: 0,
+          top: 84 + dy,
+          height: 690,
+          child: const PlantImg(PPImg.monstera, height: 690),
+        );
+      default:
+        subject = Positioned(
+          left: 0,
+          right: 0,
+          top: 70 + dy,
+          height: problem == ScanState.offline ? 560 : 640,
+          child: PlantImg(
+            PPImg.monstera,
+            height: problem == ScanState.offline ? 560 : 640,
+          ),
+        );
+    }
+
+    Widget scene = Stack(
+      fit: StackFit.expand,
+      children: [
+        const DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment(-.17, -1),
+              end: Alignment(.17, 1),
+              colors: [Color(0xFFD3DBDF), Color(0xFFE9EDF0), Color(0xFFC8D1D5)],
+              stops: [0, .45, 1],
+            ),
+          ),
+        ),
+        if (problem == ScanState.ready || problem == ScanState.found) ...[
+          Positioned(
+            left: -150,
+            top: 120 + dy,
+            height: 520,
+            child: Opacity(
+              opacity: .5,
+              child: ImageFiltered(
+                imageFilter: ui.ImageFilter.blur(sigmaX: 3, sigmaY: 3),
+                child: Image.asset(PPImg.monsteraTall),
+              ),
+            ),
+          ),
+          Positioned(
+            right: -160,
+            top: 90 + dy,
+            height: 560,
+            child: Opacity(
+              opacity: .5,
+              child: Transform.flip(
+                flipX: true,
+                child: ImageFiltered(
+                  imageFilter: ui.ImageFilter.blur(sigmaX: 3, sigmaY: 3),
+                  child: Image.asset(PPImg.monsteraTall),
+                ),
+              ),
+            ),
+          ),
+        ],
+        subject,
+      ],
+    );
+    if (problem == ScanState.unreadable) {
+      scene = ColorFiltered(
+        colorFilter: const ColorFilter.matrix([
+          .3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          .3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          .3,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+        ]),
+        child: scene,
+      );
+    }
+    return Stack(fit: StackFit.expand, children: [scene, _frame(dy)]);
+  }
+
+  Widget _frame(double dy) => Positioned(
+    left: 0,
+    right: 0,
+    top: 206 + dy,
+    height: 232,
+    child: const Center(
+      child: SizedBox(width: 300, height: 232, child: ScanFrame()),
+    ),
+  );
+}
+
+/// White viewfinder corners with a slow light band sweeping up and down.
+class ScanFrame extends StatefulWidget {
+  const ScanFrame({super.key});
+  @override
+  State<ScanFrame> createState() => _ScanFrameState();
+}
+
+class _ScanFrameState extends State<ScanFrame>
+    with SingleTickerProviderStateMixin {
+  late final _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 3200),
+  )..repeat();
 
   @override
   void dispose() {
@@ -35,390 +694,73 @@ class _ScanScreenState extends State<ScanScreen>
     super.dispose();
   }
 
-  /// Real capture via the hand-rolled platform bridge (no image_picker on
-  /// this SDK). Falls back to the bundled sample only when the bridge is
-  /// genuinely unavailable (desktop builds).
-  Future<Uint8List?> _grab({required bool camera}) async {
-    try {
-      final bytes = camera
-          ? await MediaChannel.capture()
-          : await MediaChannel.pickFromGallery();
-      return bytes; // null = user cancelled
-    } on MediaException catch (e) {
-      if (!mounted) return null;
-      if (e.message.contains('platform')) {
-        showPPSnack(context,
-            'No camera on this build — sending a sample photo instead.');
-        final data = await rootBundle.load('assets/img/sample_plant.jpg');
-        return data.buffer.asUint8List();
-      }
-      showPPSnack(context, e.message, error: true);
-      return null;
-    }
-  }
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _c,
+    builder: (_, _) {
+      // 0 → .5 → 1 maps to low → high → low, eased both ways.
+      final t = _c.value < .5 ? _c.value * 2 : (1 - _c.value) * 2;
+      final y = 116 - 69.6 * Curves.easeInOut.transform(t);
+      return CustomPaint(painter: _FramePainter(y));
+    },
+  );
+}
 
-  Future<void> _run({required bool camera}) async {
-    if (_busy) return;
-    final bytes = await _grab(camera: camera);
-    if (bytes == null || !mounted) return;
+class _FramePainter extends CustomPainter {
+  _FramePainter(this.bandTop);
+  final double bandTop;
 
-    setState(() {
-      _busy = true;
-      _retakeHint = null;
-    });
-    try {
-      if (_diagnoseMode) {
-        final session = await _api.startDiagnosis(bytes);
-        if (!mounted) return;
-        Navigator.of(context).pushReplacement(MaterialPageRoute(
-            builder: (_) => DiagnosisScreen(sessionId: session.id)));
-        return;
-      }
+  @override
+  void paint(Canvas canvas, Size size) {
+    final clip = RRect.fromRectAndRadius(
+      const Rect.fromLTWH(3, 3, 294, 226),
+      const Radius.circular(24),
+    );
+    canvas.save();
+    canvas.clipRRect(clip);
+    canvas.drawRect(
+      Rect.fromLTWH(0, bandTop, 300, 232),
+      Paint()..color = const Color(0x42FFFFFF),
+    );
+    canvas.drawRect(
+      Rect.fromLTWH(0, bandTop - 1.5, 300, 3),
+      Paint()..color = PP.white,
+    );
+    canvas.restore();
 
-      final result = await _api.scan(bytes);
-      if (!mounted) return;
-      if (result.notAPlant) {
-        setState(() => _retakeHint =
-            "That doesn't look like a plant. Point the camera at a plant and "
-            'fill the frame with it.');
-        return;
-      }
-      if (result.retake) {
-        setState(() => _retakeHint =
-            "Couldn't confidently identify that${result.confidencePercent > 0 ? ' (${result.confidencePercent}% match)' : ''}. "
-            'Get closer, fill the frame with the plant, and use daylight.');
-        return;
-      }
-      Navigator.of(context).pushReplacement(MaterialPageRoute(
-          builder: (_) => ScanResultScreen(result: result)));
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      if (e.isBadRequest && e.message.toLowerCase().contains('blur')) {
-        setState(() => _retakeHint =
-            'That photo was too blurry to read. Hold still and tap again.');
-      } else if (e.isRateLimited) {
-        showPPSnack(
-            context,
-            _diagnoseMode
-                ? "You've used today's 5 diagnoses. Try again tomorrow."
-                : "You've used today's 3 scans. Try again tomorrow.",
-            error: true);
-      } else if (e.isServer) {
-        setState(() => _retakeHint =
-            "The identifier couldn't read that image. Try a clear, well-lit shot of the whole plant.");
-      } else {
-        showPPSnack(context, e.message, error: true);
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    final p = Paint()
+      ..color = PP.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 4
+      ..strokeCap = StrokeCap.round;
+    final shadow = Paint()
+      ..color = const Color(0x66102012)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 4
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3);
+    final path = Path()
+      ..moveTo(26, 2)
+      ..lineTo(70, 2)
+      ..moveTo(2, 26)
+      ..lineTo(2, 70)
+      ..moveTo(2, 26)
+      ..quadraticBezierTo(2, 2, 26, 2)
+      ..moveTo(230, 2)
+      ..lineTo(274, 2)
+      ..quadraticBezierTo(298, 2, 298, 26)
+      ..lineTo(298, 70)
+      ..moveTo(298, 162)
+      ..lineTo(298, 206)
+      ..quadraticBezierTo(298, 230, 274, 230)
+      ..lineTo(230, 230)
+      ..moveTo(70, 230)
+      ..lineTo(26, 230)
+      ..quadraticBezierTo(2, 230, 2, 206)
+      ..lineTo(2, 162);
+    canvas.drawPath(path.shift(const Offset(0, 1)), shadow);
+    canvas.drawPath(path, p);
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF20301F),
-      body: Stack(
-        children: [
-          const Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0xFFC7D9AC), Color(0xFF93A87E), Color(0xFF3B4C36)],
-                  stops: [0.0, 0.42, 1.0],
-                ),
-              ),
-            ),
-          ),
-          SafeArea(
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(22, 14, 22, 0),
-                  child: Row(
-                    children: [
-                      _glassCircle(LucideIcons.chevronLeft,
-                          onTap: () => Navigator.of(context).maybePop()),
-                      const SizedBox(width: 14),
-                      Text(_diagnoseMode ? 'Diagnose a plant' : 'Identify a plant',
-                          style: const TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                              color: PP.bone)),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 30),
-                GestureDetector(
-                  onTap: _busy ? null : () => _run(camera: true),
-                  child: _frame(),
-                ),
-                const SizedBox(height: 22),
-                Text(
-                    _diagnoseMode
-                        ? 'Photograph the affected leaves'
-                        : 'Frame the whole plant',
-                    style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: -0.3,
-                        color: PP.bone)),
-                const SizedBox(height: 4),
-                Text('Tap the circle to open your camera',
-                    style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                        color: PP.bone.withValues(alpha: 0.7))),
-                if (_retakeHint != null) ...[
-                  const SizedBox(height: 16),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 30),
-                    child: Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: PP.amberBg,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Icon(LucideIcons.triangleAlert,
-                              size: 18, color: PP.amberFg),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(_retakeHint!,
-                                style: const TextStyle(
-                                    fontSize: 12.5,
-                                    height: 1.45,
-                                    fontWeight: FontWeight.w600,
-                                    color: PP.amberFg)),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-                const Spacer(),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(22, 0, 22, 30),
-                  child: Column(
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          GestureDetector(
-                            onTap: () =>
-                                setState(() => _diagnoseMode = false),
-                            child: _modePill('Identify', active: !_diagnoseMode),
-                          ),
-                          const SizedBox(width: 9),
-                          GestureDetector(
-                            onTap: () => setState(() => _diagnoseMode = true),
-                            child: _modePill('Diagnose', active: _diagnoseMode),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 22),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          _squareGlass(LucideIcons.image, 'Gallery',
-                              onTap: _busy ? null : () => _run(camera: false)),
-                          _shutter(),
-                          // Balances the row so the shutter stays centred.
-                          const SizedBox(width: 54),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _frame() {
-    return SizedBox(
-      width: 290,
-      height: 290,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          _corner(top: 0, left: 0, tl: true),
-          _corner(top: 0, right: 0, tr: true),
-          _corner(bottom: 0, left: 0, bl: true),
-          _corner(bottom: 0, right: 0, br: true),
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(_busy ? LucideIcons.loader : LucideIcons.camera,
-                  size: 64, color: PP.bone.withValues(alpha: 0.9)),
-              const SizedBox(height: 10),
-              Text(_busy ? 'Reading…' : 'Tap to open camera',
-                  style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: PP.bone.withValues(alpha: 0.8))),
-            ],
-          ),
-          if (!_busy)
-            AnimatedBuilder(
-              animation: _c,
-              builder: (context, _) {
-                final t = (_c.value - 0.5) * 2;
-                return Align(
-                  alignment: Alignment(0, t * 0.84),
-                  child: Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 8),
-                    height: 2,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(colors: [
-                        PP.lime.withValues(alpha: 0),
-                        PP.lime,
-                        PP.lime.withValues(alpha: 0),
-                      ]),
-                    ),
-                  ),
-                );
-              },
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _corner({
-    double? top,
-    double? left,
-    double? right,
-    double? bottom,
-    bool tl = false,
-    bool tr = false,
-    bool bl = false,
-    bool br = false,
-  }) {
-    const side = BorderSide(color: PP.bone, width: 3);
-    return Positioned(
-      top: top,
-      left: left,
-      right: right,
-      bottom: bottom,
-      child: Container(
-        width: 56,
-        height: 56,
-        decoration: BoxDecoration(
-          border: Border(
-            top: (tl || tr) ? side : BorderSide.none,
-            bottom: (bl || br) ? side : BorderSide.none,
-            left: (tl || bl) ? side : BorderSide.none,
-            right: (tr || br) ? side : BorderSide.none,
-          ),
-          borderRadius: BorderRadius.only(
-            topLeft: tl ? const Radius.circular(22) : Radius.zero,
-            topRight: tr ? const Radius.circular(22) : Radius.zero,
-            bottomLeft: bl ? const Radius.circular(22) : Radius.zero,
-            bottomRight: br ? const Radius.circular(22) : Radius.zero,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _glassCircle(IconData icon, {VoidCallback? onTap}) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 44,
-        height: 44,
-        decoration: BoxDecoration(
-          color: PP.ink.withValues(alpha: 0.4),
-          shape: BoxShape.circle,
-        ),
-        child: Icon(icon, size: 19, color: PP.bone),
-      ),
-    );
-  }
-
-  Widget _squareGlass(IconData icon, String label, {VoidCallback? onTap}) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 54,
-            height: 54,
-            decoration: BoxDecoration(
-              color: PP.bone.withValues(alpha: 0.22),
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Icon(icon, size: 22, color: PP.bone),
-          ),
-          const SizedBox(height: 6),
-          Text(label,
-              style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w600,
-                  color: PP.bone.withValues(alpha: 0.7))),
-        ],
-      ),
-    );
-  }
-
-  Widget _shutter() {
-    return GestureDetector(
-      onTap: _busy ? null : () => _run(camera: true),
-      child: Container(
-        width: 86,
-        height: 86,
-        decoration: BoxDecoration(
-          color: PP.bone,
-          shape: BoxShape.circle,
-          boxShadow: [
-            BoxShadow(
-                color: PP.bone.withValues(alpha: 0.28),
-                blurRadius: 0,
-                spreadRadius: 6),
-          ],
-        ),
-        child: Center(
-          child: Container(
-            width: 66,
-            height: 66,
-            decoration:
-                const BoxDecoration(color: PP.lime, shape: BoxShape.circle),
-            child: _busy
-                ? const Padding(
-                    padding: EdgeInsets.all(20),
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2.6, color: PP.ink),
-                  )
-                : Icon(_diagnoseMode ? LucideIcons.stethoscope : LucideIcons.camera,
-                    size: 28, color: PP.ink),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _modePill(String label, {required bool active}) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      decoration: BoxDecoration(
-        color: active ? PP.bone : PP.ink.withValues(alpha: 0.4),
-        borderRadius: BorderRadius.circular(22),
-      ),
-      child: Text(label,
-          style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: active ? PP.ink : PP.bone)),
-    );
-  }
+  bool shouldRepaint(_FramePainter old) => old.bandTop != bandTop;
 }
